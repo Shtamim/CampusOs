@@ -1,0 +1,6 @@
+{
+  "name": "CampusOS",
+  "description": "Student workspace for courses, deadlines, study planner, notes, grades, attendance, flashcards, timetable, and engineering tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,128 @@
+@import "tailwindcss";
+
+:root {
+  --h: 262;
+  --bg: #f6f5fa;
+  --s1: #ffffff;
+  --s2: #efedf6;
+  --tx: #1b1830;
+  --mu: #6d6a85;
+  --bd: #e1def0;
+  --ac: hsl(var(--h) 80% 56%);
+  --ac2: hsl(var(--h) 80% 56% / 0.13);
+  --ok: #1f9d6b;
+  --wa: #d98a14;
+  --er: #d9455f;
+  --sh: 0 1px 2px #1b18300f, 0 8px 24px #1b18300a;
+  color-scheme: light;
+}
+
+:root[data-t="dark"] {
+  --bg: #12111c;
+  --s1: #1b1a29;
+  --s2: #242336;
+  --tx: #ecebf7;
+  --mu: #9a98b5;
+  --bd: #2d2c43;
+  --ac: hsl(var(--h) 85% 68%);
+  --ac2: hsl(var(--h) 85% 68% / 0.16);
+  --sh: 0 8px 24px #0006;
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-t="light"]):not([data-t="dark"]) {
+    --bg: #12111c;
+    --s1: #1b1a29;
+    --s2: #242336;
+    --tx: #ecebf7;
+    --mu: #9a98b5;
+    --bd: #2d2c43;
+    --ac: hsl(var(--h) 85% 68%);
+    --ac2: hsl(var(--h) 85% 68% / 0.16);
+    --sh: 0 8px 24px #0006;
+    color-scheme: dark;
+  }
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+:root {
+  padding-top: env(safe-area-inset-top, 0);
+}
+
+body {
+  font-family: 'Figtree', system-ui, -apple-system, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  background-color: var(--bg);
+  color: var(--tx);
+  background-image: radial-gradient(60rem 30rem at 100% -10%, var(--ac2), transparent);
+  background-attachment: fixed;
+}
+
+h1,
+h2,
+h3,
+.font-display {
+  font-family: 'Bricolage Grotesque', sans-serif;
+  letter-spacing: -0.02em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: 2px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Primary button text contrast in dark mode */
+.btn-primary {
+  background-color: var(--ac);
+  color: #ffffff;
+}
+
+:root[data-t="dark"] .btn-primary {
+  color: #15112b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-t="light"]):not([data-t="dark"]) .btn-primary {
+    color: #15112b;
+  }
+}
+
+/* Focus timer progress ring */
+.focus-ring {
+  width: 210px;
+  height: 210px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: conic-gradient(var(--ac) calc(var(--p, 0) * 1%), var(--s2) 0);
+}
+
+.focus-ring-inner {
+  width: 174px;
+  height: 174px;
+  border-radius: 50%;
+  background: var(--s1);
+  display: grid;
+  place-items: center;
+  font-family: 'Bricolage Grotesque', sans-serif;
+  font-weight: 700;
+  font-size: 2.6rem;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}
