@@ -1,7 +1,13 @@
 import { initializeApp, FirebaseApp } from "firebase/app";
 import { getAuth, Auth } from "firebase/auth";
-import { getFirestore, Firestore } from "firebase/firestore";
-import { getAnalytics, Analytics } from "firebase/analytics";
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  Firestore,
+} from "firebase/firestore";
+import { getAnalytics, isSupported, Analytics } from "firebase/analytics";
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -10,7 +16,7 @@ const firebaseConfig = {
   storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
   messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
   appId: import.meta.env.VITE_FIREBASE_APP_ID,
-  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID 
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID,
 };
 
 let app: FirebaseApp | null = null;
@@ -19,37 +25,39 @@ let db: Firestore | null = null;
 let analytics: Analytics | null = null;
 
 try {
-  // Main app initialization
   app = initializeApp(firebaseConfig);
 
-  // Type guard: Only initialize child services if 'app' is successfully initialized
-  if (app) {
-    try {
-      auth = getAuth(app);
-    } catch (authError) {
-      console.error("Firebase Auth failed to initialize: ", authError);
-    }
+  try {
+    auth = getAuth(app);
+  } catch (authError) {
+    console.error("Firebase Auth failed to initialize: ", authError);
+  }
 
+  try {
+    // Firestore with offline cache (IndexedDB), shared across tabs
+    db = initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    });
+  } catch (firestoreError) {
+    console.error("Persistent Firestore failed, using default: ", firestoreError);
     try {
-      db = getFirestore(app);
-    } catch (firestoreError) {
-      console.error("Cloud Firestore failed to initialize: ", firestoreError);
-    }
-
-    // Initialize Analytics safely (Browser only)
-    if (typeof window !== "undefined") {
-      try {
-        analytics = getAnalytics(app);
-      } catch (analyticsError) {
-        console.error("Firebase Analytics failed to initialize: ", analyticsError);
-      }
+      db = getFirestore(app); // fallback without offline cache
+    } catch (e) {
+      console.error("Cloud Firestore failed to initialize: ", e);
     }
   }
 
+  if (typeof window !== "undefined") {
+    isSupported()
+      .then((ok) => {
+        if (ok && app) analytics = getAnalytics(app);
+      })
+      .catch((e) => console.error("Analytics failed to initialize: ", e));
+  }
 } catch (initError) {
   console.error("Firebase SDK failed to initialize entirely: ", initError);
 }
 
-// Export all initialized services safely
 export { app, auth, db, analytics };
-
