@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from './firebase';
+import { AuthComponent } from './components/AuthComponent';
 import type {
   BoardTask,
   CampusState,
@@ -22,12 +25,15 @@ import {
   applyTheme,
   createDefaultState,
   getCourseOptions,
-  loadState,
   normalizeState,
-  saveState,
   todayIso,
   uid,
 } from './utils/campus';
+import {
+  loadCloudState,
+  saveCloudState,
+  subscribeCloudState,
+} from './utils/CloudState';
 import { Logo } from './components/Logo';
 import { ConfirmModal, ModalForm } from './components/UiPrimitives';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
@@ -60,18 +66,33 @@ interface ActiveConfirm {
   onConfirm: () => void;
 }
 
+type SyncStatus = 'loading' | 'signedOut' | 'synced' | 'saving' | 'error';
+
+const SAVE_DEBOUNCE_MS = 800;
+
 function getHashPage(): PageId {
   const hash = window.location.hash.slice(1) as PageId;
   return NAV_ITEMS.some((item) => item.id === hash) ? hash : 'dashboard';
 }
 
 export default function App() {
-  const [state, setState] = useState<CampusState>(() => loadState());
+  // App data now lives in Firestore (users/{uid}/data/appState).
+  // It starts as defaults and is replaced by the cloud copy after login.
+  const [state, setState] = useState<CampusState>(() => createDefaultState());
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('loading');
   const [page, setPage] = useState<PageId>(() => getHashPage());
   const [menuOpen, setMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [modalConfig, setModalConfig] = useState<ActiveModal | null>(null);
   const [confirmConfig, setConfirmConfig] = useState<ActiveConfirm | null>(null);
+
+  // Cloud sync refs
+  const uidRef = useRef<string | null>(null);
+  const hydratedRef = useRef(false); // true once cloud data has been loaded
+  const lastJsonRef = useRef(''); // JSON of the last state known to be in the cloud
+  const pendingRef = useRef<{ json: string; state: CampusState } | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const authRunRef = useRef(0); // guards against overlapping login/logout runs
 
   // Toast state
   const [toastMsg, setToastMsg] = useState('');
@@ -91,13 +112,152 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToastVisible(false), 2200);
   }, []);
 
+  // Pure updater: cloud persistence happens in the effect below
   const updateState = useCallback((updater: (prev: CampusState) => CampusState) => {
-    setState((prev) => {
-      const next = updater(prev);
-      saveState(next);
-      return next;
-    });
+    setState((prev) => updater(prev));
   }, []);
+
+  /* ---------------------------- Cloud sync ---------------------------- */
+
+  // Writes the latest pending state to Firestore right now.
+  const flushNow = useCallback(async () => {
+    const pending = pendingRef.current;
+    const currentUid = uidRef.current;
+    if (!pending || !currentUid) return;
+    pendingRef.current = null;
+    // Mark as "in cloud" before the write so our own snapshot echo is ignored
+    lastJsonRef.current = pending.json;
+    try {
+      await saveCloudState(currentUid, pending.state);
+      const stillPending = () => pendingRef.current !== null;
+      setSyncStatus(stillPending() ? 'saving' : 'synced');
+    } catch (err) {
+      console.error('Cloud save failed', err);
+      lastJsonRef.current = ''; // forces a retry on the next change
+      setSyncStatus('error');
+    }
+  }, []);
+
+  // Login / logout: load the user's cloud data and subscribe to live updates
+  useEffect(() => {
+    if (!auth) {
+      setSyncStatus('error');
+      return;
+    }
+
+    let unsubscribeSnapshot: (() => void) | undefined;
+
+    const offAuth = onAuthStateChanged(auth, async (user) => {
+      const runId = ++authRunRef.current;
+      unsubscribeSnapshot?.();
+      unsubscribeSnapshot = undefined;
+      hydratedRef.current = false;
+      pendingRef.current = null;
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+
+      if (!user) {
+        uidRef.current = null;
+        lastJsonRef.current = '';
+        setState(createDefaultState()); // nothing of the old user stays on screen
+        setSyncStatus('signedOut');
+        return;
+      }
+
+      uidRef.current = user.uid;
+      setSyncStatus('loading');
+
+      try {
+        let cloud = await loadCloudState(user.uid);
+        if (runId !== authRunRef.current) return; // a newer login/logout took over
+
+        // One-time migration of data previously kept only in this browser
+        if (!cloud) {
+          const legacy = localStorage.getItem(STORAGE_KEY);
+          if (legacy) {
+            try {
+              cloud = JSON.parse(legacy);
+              await saveCloudState(user.uid, normalizeState(cloud));
+              localStorage.removeItem(STORAGE_KEY);
+            } catch (migrationError) {
+              console.error('Local data migration failed', migrationError);
+              cloud = null;
+            }
+          }
+        }
+        if (runId !== authRunRef.current) return;
+
+        const next = cloud ? normalizeState(cloud) : createDefaultState();
+        lastJsonRef.current = JSON.stringify(next);
+        setState(next);
+        hydratedRef.current = true;
+        setSyncStatus('synced');
+
+        // Live updates from the user's other devices
+        unsubscribeSnapshot = subscribeCloudState(
+          user.uid,
+          (remote) => {
+            if (!remote || runId !== authRunRef.current) return;
+            const incoming = normalizeState(remote);
+            const json = JSON.stringify(incoming);
+            if (json === lastJsonRef.current) return; // nothing new
+            lastJsonRef.current = json;
+            setState(incoming);
+          },
+          (err) => {
+            console.error('Cloud sync error', err);
+            setSyncStatus('error');
+          },
+        );
+      } catch (err) {
+        console.error('Could not load cloud data', err);
+        setSyncStatus('error');
+      }
+    });
+
+    return () => {
+      offAuth();
+      unsubscribeSnapshot?.();
+    };
+  }, []);
+
+  // Save changes (debounced) once cloud data has been loaded
+  useEffect(() => {
+    if (!hydratedRef.current || !uidRef.current) return;
+    const json = JSON.stringify(state);
+    if (json === lastJsonRef.current) return;
+
+    pendingRef.current = { json, state };
+    setSyncStatus('saving');
+    saveTimerRef.current = window.setTimeout(() => {
+      void flushNow();
+    }, SAVE_DEBOUNCE_MS);
+
+    return () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    };
+  }, [state, flushNow]);
+
+  // Save immediately when the tab is hidden or closed so no edit is lost
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+        void flushNow();
+      }
+    };
+    const onPageHide = () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      void flushNow();
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [flushNow]);
+
+  /* -------------------------------------------------------------------- */
 
   useEffect(() => {
     applyTheme(state.cfg);
@@ -135,31 +295,32 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Focus timer tick
+  // Focus timer tick (only decrements)
   useEffect(() => {
     if (!timerRunning) return;
     const id = window.setInterval(() => {
-      setTimerSeconds((prev) => {
-        if (prev <= 1) {
-          setTimerRunning(false);
-          const minsCompleted = Math.round(timerLength / 60);
-          if (minsCompleted >= 25) {
-            updateState((s) => ({
-              ...s,
-              sessions: [
-                ...s.sessions,
-                { date: todayIso(), min: minsCompleted, courseId: studyCourseId },
-              ],
-            }));
-          }
-          showToast('Session complete — nice work');
-          return timerLength;
-        }
-        return prev - 1;
-      });
+      setTimerSeconds((prev) => Math.max(0, prev - 1));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [timerRunning, timerLength, studyCourseId, updateState, showToast]);
+  }, [timerRunning]);
+
+  // Focus timer completion (runs once when it hits zero)
+  useEffect(() => {
+    if (!timerRunning || timerSeconds > 0) return;
+    setTimerRunning(false);
+    const minsCompleted = Math.round(timerLength / 60);
+    if (minsCompleted >= 25) {
+      updateState((s) => ({
+        ...s,
+        sessions: [
+          ...s.sessions,
+          { date: todayIso(), min: minsCompleted, courseId: studyCourseId },
+        ],
+      }));
+    }
+    showToast('Session complete — nice work');
+    setTimerSeconds(timerLength);
+  }, [timerSeconds, timerRunning, timerLength, studyCourseId, updateState, showToast]);
 
   const courseOpts = useMemo(() => getCourseOptions(state.courses), [state.courses]);
 
@@ -780,6 +941,39 @@ export default function App() {
     [],
   );
 
+  const syncLabel: Record<SyncStatus, string> = {
+    loading: 'Loading…',
+    signedOut: '',
+    synced: '☁ Saved to cloud',
+    saving: '☁ Saving…',
+    error: '⚠ Sync problem',
+  };
+
+  /* ------------------------ Loading / sign-in gates ------------------------ */
+
+  if (syncStatus === 'loading') {
+    return (
+      <div
+        className="min-h-screen flex items-center justify-center"
+        style={{ color: 'var(--mu)' }}
+      >
+        Loading your data…
+      </div>
+    );
+  }
+
+  if (syncStatus === 'signedOut') {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-5 px-4 text-center">
+        <Logo />
+        <p style={{ color: 'var(--mu)' }}>
+          Sign in to load your courses, deadlines and notes from any device.
+        </p>
+        <AuthComponent />
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen grid grid-cols-1 md:grid-cols-[232px_1fr]">
       {/* Mobile drawer backdrop */}
@@ -844,6 +1038,19 @@ export default function App() {
           </span>
 
           <div className="flex-1" />
+
+          {/* Cloud sync indicator */}
+          <span
+            className="hidden sm:inline text-[0.78rem] whitespace-nowrap"
+            style={{ color: syncStatus === 'error' ? 'crimson' : 'var(--mu)' }}
+            role="status"
+            aria-live="polite"
+          >
+            {syncLabel[syncStatus]}
+          </span>
+
+          {/* Auth buttons */}
+          <AuthComponent />
 
           <button
             type="button"
@@ -1037,9 +1244,7 @@ export default function App() {
             onImportJson={async (file) => {
               try {
                 const parsed = JSON.parse(await file.text());
-                const normalized = normalizeState(parsed);
-                saveState(normalized);
-                setState(normalized);
+                setState(normalizeState(parsed)); // synced to the cloud by the save effect
                 showToast('Imported backup');
               } catch {
                 showToast('That file is not valid JSON');
@@ -1048,13 +1253,12 @@ export default function App() {
             onRequestReset={() =>
               setConfirmConfig({
                 title: 'Erase all data?',
-                message: 'This will remove all saved courses, deadlines, notes, grades, and settings.',
+                message:
+                  'This will remove all saved courses, deadlines, notes, grades, and settings from your account on every device.',
                 confirmLabel: 'Reset',
                 onConfirm: () => {
-                  localStorage.removeItem(STORAGE_KEY);
-                  const fresh = createDefaultState();
-                  saveState(fresh);
-                  setState(fresh);
+                  localStorage.removeItem(STORAGE_KEY); // clears any leftover old browser data
+                  setState(createDefaultState()); // the save effect writes the empty state to the cloud
                   setConfirmConfig(null);
                   showToast('Reset complete');
                 },
